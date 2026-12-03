@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
 from functools import cache
 import json
 from pathlib import Path
@@ -149,6 +150,30 @@ def resolve(fact, evidence):
             "selected_evidence_ids": [r["evidence_id"] for r in strongest], "observed_values": usable}
 
 
+def derive_difference(fact, facts, zh):
+    left_id, right_id = fact["difference"]
+    left, right = facts.get(left_id, {}), facts.get(right_id, {})
+    if any(r.get("status") != "resolved" or r["effective_state"] == "default" for r in (left, right)):
+        return {**fact, "status": "missing", "reason": "Difference needs two verified non-default values."}
+    unit = left.get("unit", "")
+    if unit != right.get("unit", ""):
+        return {**fact, "status": "missing_unit", "reason": "Difference needs values in the same unit."}
+    try:
+        value = Decimal(str(left["value"])) - Decimal(str(right["value"]))
+        if not value.is_finite():
+            raise InvalidOperation
+    except InvalidOperation:
+        return {**fact, "status": "missing", "reason": "Difference needs two finite numerical values."}
+    if unit == "%":
+        unit = "个百分点" if zh else "percentage points"
+    number = format(value, "f")
+    if "." in number:
+        number = number.rstrip("0").rstrip(".")
+    selected = list(dict.fromkeys(left["selected_evidence_ids"] + right["selected_evidence_ids"]))
+    return {**fact, "status": "resolved", "value": number, "unit": unit, "effective_state": "derived",
+            "display": f"{number} {unit}".strip(), "selected_evidence_ids": selected, "observed_values": []}
+
+
 def table_cell(value):
     return str(value).replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
 
@@ -177,6 +202,7 @@ def assemble(draft, root, case=None):
     evidence = indexed(draft["evidence"], "evidence")
     uncertainty = list(draft.get("uncertainty", []))
     changes = list(draft.get("changes", []))
+    zh = draft.get("language", "").lower() in {"zh", "zh-cn", "中文"}
     for row in evidence.values():
         try:
             row["value"] = extract(row, root)
@@ -184,7 +210,11 @@ def assemble(draft, root, case=None):
         except (OSError, ValueError, TypeError, IndexError, KeyError) as exc:
             row["verification"] = "unverified"
             uncertainty.append({"evidence_id": row["id"], "reason": str(exc)})
-    facts = {key: resolve(row, evidence) for key, row in indexed(draft["facts"], "fact").items()}
+    supplied = indexed(draft["facts"], "fact")
+    facts = {key: resolve(row, evidence) for key, row in supplied.items() if "difference" not in row}
+    for key, row in supplied.items():
+        if "difference" in row:
+            facts[key] = derive_difference(row, facts, zh)
     for fact in facts.values():
         if fact["status"] != "resolved":
             uncertainty.append({"fact_id": fact["id"], "reason": fact["reason"]})
@@ -194,7 +224,6 @@ def assemble(draft, root, case=None):
     comparisons = list(comparison_rows(draft.get("comparisons", []), facts))
     comparison_status = {row["label"]: row["status"] for row in comparisons}
 
-    zh = draft.get("language", "").lower() in {"zh", "zh-cn", "中文"}
     spacer = "" if zh else " "
     missing = "待核" if zh else "unconfirmed"
     units, parts, seen = [], [], set()
@@ -253,19 +282,24 @@ def assemble(draft, root, case=None):
             parts.append("## " + section["heading"] + "\n\n" + "\n\n".join(paragraphs))
 
     titles = ("项目", "适用范围", "值", "记录性质", "来源") if zh else ("Setting", "Scope", "Value", "Record", "Source")
-    states = {"actual": "实际", "specified": "指定", "default": "默认"} if zh else {k: k for k in PRIORITY}
+    states = {"actual": "实际", "specified": "指定", "default": "默认", "derived": "计算"} if zh else {
+        "actual": "actual", "specified": "specified", "default": "default", "derived": "calculated",
+    }
+    gaps = {"conflict": "记录冲突", "missing_unit": "单位待核"} if zh else {
+        "conflict": "conflicting records", "missing_unit": "unit unconfirmed",
+    }
     rows = []
     for fact in facts.values():
         if fact.get("table", True) is False:
             continue
-        refs = fact.get("selected_evidence_ids") or [r["evidence_id"] for r in fact["observations"]]
+        refs = fact.get("selected_evidence_ids") or [r["evidence_id"] for r in fact.get("observations", [])]
         references = ", ".join(f"{evidence[key]['file']} ({evidence[key]['locator']})" for key in refs if key in evidence)
-        rows.append((fact["label"], fact["scope"], fact.get("display", missing),
+        rows.append((fact["label"], fact["scope"], fact.get("display", gaps.get(fact["status"], missing)),
                      states.get(fact.get("effective_state"), missing), references))
     parameters = table(titles, rows)
     if rows:
         parts.append("## " + draft.get("table_heading", "参数与来源" if zh else "Settings and provenance") + "\n\n" + parameters.rstrip())
-    if comparisons:
+    if comparisons and draft.get("show_comparison_table"):
         headers = ("条件", "实验臂 A", "实验臂 B", "核查") if zh else ("Condition", "Arm A", "Arm B", "Check")
         labels = {"matched":"一致", "different":"不同", "unknown":"待核"} if zh else {s:s for s in ("matched","different","unknown")}
         checks = ((r["label"], r["left_display"] or missing, r["right_display"] or missing, labels[r["status"]]) for r in comparisons)
