@@ -222,6 +222,8 @@ def apply_plan(text, plan):
             label = record.get("label")
             if key in blocked or ref in blocked:
                 issue = blocked.get(key) or blocked[ref]
+            elif role == "uncertain" and isinstance(basis, str) and basis.strip():
+                issue = basis
             elif not ref or not record.get("title") or not record.get("source"):
                 issue = "usable bibliographic identity or source is missing"
             elif role not in ROLES or not isinstance(basis, str) or not basis.strip():
