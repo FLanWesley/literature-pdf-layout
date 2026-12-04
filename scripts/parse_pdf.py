@@ -1,7 +1,6 @@
 """Extract PDF text in visual reading order with source coordinates."""
 
 import argparse
-from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 import json
@@ -16,6 +15,7 @@ from pdfplumber.utils.exceptions import PdfminerException
 Box = tuple[float, float, float, float]
 PAGE_NUMBER = re.compile(r"(?:page\s+)?\d{1,5}(?:\s*(?:/|of)\s*\d{1,5})?", re.I)
 CAPTION = re.compile(r"^(?:fig(?:ure)?\.?|table|图|表)\s*[A-Z]?\d+(?:[.-]\d+)*", re.I)
+TABLE_CAPTION = re.compile(r"^(?:table|表)\s*[A-Z]?\d+(?:[.-]\d+)*\s*[:.：]", re.I)
 SECTION = re.compile(
     r"^(?:\d+(?:\.\d+)*[.)]?\s*)?"
     r"(?:abstract|keywords|introduction|background|(?:materials and )?methods|"
@@ -25,12 +25,14 @@ SECTION = re.compile(
 )
 NUMBERED_HEADING = re.compile(r"^\d+(?:\.\d+)*[.)]?\s+[^\W\d_]", re.UNICODE)
 MISSING_GLYPH = re.compile(r"\(cid:\d+\)|\ufffd")
+EMPHASIZED_FONT = re.compile(r"bold|demi|semibold|-medi", re.I)
 COORDINATE_SYSTEM = "PDF points, [x0, top, x1, bottom] from the top-left"
 ISSUE_DETAILS = {
     "no_extractable_body_text": "The page has no extractable body text. Inspect the page image.",
     "unmapped_glyphs": "Some glyphs lack a Unicode mapping. Compare affected text with the page image.",
     "rotated_text_requires_order_review": "Verify the order of the rotated text against the original page.",
     "mostly_raster_page": "A large image covers the page and little body text was extracted. Inspect the image.",
+    "inferred_table_structure": "Horizontal rules and aligned text locate a table. Check inferred columns, blank positions and spanning headers against the rendered page.",
 }
 
 
@@ -61,6 +63,7 @@ class Page:
     rotated: list[Word]
     images: list[Box]
     tables: list[dict]
+    corrections: list[dict]
 
 
 def box_for(objects) -> Box:
@@ -125,16 +128,6 @@ def horizontal_runs(row: list[Word], gap: float) -> list[list[Word]]:
     return runs
 
 
-def nearby_count(left: list[float], right: list[float], tolerance: float) -> int:
-    right = sorted(right)
-    count = 0
-    for y in left:
-        index = bisect_left(right, y - tolerance)
-        if index < len(right) and right[index] <= y + tolerance:
-            count += 1
-    return count
-
-
 def find_gutter(runs: list[list[list[Word]]], page: Page) -> float | None:
     x0, _, x1, _ = page.box
     width = x1 - x0
@@ -144,20 +137,22 @@ def find_gutter(runs: list[list[list[Word]]], page: Page) -> float | None:
         for run in row
         if run[-1].box[2] - run[0].box[0] >= width * 0.145
     ]
-    winner = None
-    best_score = None
+    bucket_size = max(42, page.size * 5)
+    winner, best_score = None, None
     for offset in range(30, 71):
         x = x0 + width * offset / 100
-        left = [center_y(box) for box in spans if box[2] <= x - 2]
-        right = [center_y(box) for box in spans if box[0] >= x + 2]
-        if min(len(left), len(right)) < 4:
+        sides = ([box for box in spans if box[2] <= x - 2], [box for box in spans if box[0] >= x + 2])
+        left, right = (Counter(int(center_y(box) / bucket_size) for box in side) for side in sides)
+        continuing = [k for k in left.keys() & right.keys() if left[k] >= 2 and right[k] >= 2]
+        support = sum(min(left[k], right[k]) for k in continuing)
+        if support < 4:
             continue
-        tolerance = max(11, page.size * 1.75)
-        paired = min(nearby_count(left, right, tolerance), nearby_count(right, left, tolerance))
-        crossing = len(spans) - len(left) - len(right)
-        if paired < 4 or 2 * paired <= crossing:
+        crossing = sum(box[0] < x + 2 and box[2] > x - 2
+                       for box in spans if int(center_y(box) / bucket_size) in continuing)
+        gap = min(box[0] for box in sides[1]) - max(box[2] for box in sides[0])
+        score = (2 * support - crossing, support, gap, -abs(offset - 50))
+        if score[0] <= 0:
             continue
-        score = (2 * paired - crossing, paired, -abs(offset - 50))
         if best_score is None or score > best_score:
             winner, best_score = x, score
     return winner
@@ -179,29 +174,141 @@ def ruled_tables(pdf_page) -> list[dict]:
             ]
             for text_row, row in zip(text_rows, table.rows)
         ]
-        output.append({"box": table.bbox, "cells": cells})
+        output.append({"box": table.bbox, "cells": cells, "method": "ruled"})
     return output
+
+
+def overlapping(a: Box, b: Box) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def caption_near(words: list[Word], box: Box, size: float) -> list[Line]:
+    x0, top, x1, bottom = box
+    band_words = [word for word in words if x0 - 32 <= word.box[0] < x1
+                  and (top - 3 * size <= center_y(word.box) < top
+                       or bottom < center_y(word.box) <= bottom + 3 * size)]
+    lines = [line_from(run) for row in visual_rows(band_words, size)
+             for run in horizontal_runs(row, max(10, size * 1.10))]
+    return [line for line in lines if TABLE_CAPTION.match(line.text)]
+
+
+def aligned_table_rows(words: list[Word], box: Box, size: float) -> dict:
+    rows = visual_rows([word for word in words if point_in_box(word, box)], size)
+    groups = [[line_from(run) for run in horizontal_runs(row, max(5, size * 0.70))] for row in rows]
+    widths = Counter(len(row) for row in groups if len(row) >= 2)
+    count = max(widths, key=lambda n: (widths[n], n), default=0)
+    full = [row for row in groups if count and len(row) == count]
+    cuts = []
+    for col in range(count - 1):
+        end = max(row[col].box[2] for row in full)
+        start = min(row[col + 1].box[0] for row in full)
+        if end >= start:
+            cuts = []
+            break
+        cuts.append((end + start) / 2)
+    infer = len(full) >= 2 and bool(cuts)
+    cells, line_groups = [], []
+    for words_in_row, runs in zip(rows, groups):
+        line_groups.append([{"text": run.text, "bbox_pt": rounded(run.box)} for run in runs])
+        if not infer:
+            continue
+        spans = [tuple(sum(word.box[0] >= cut for cut in cuts) for word in run)
+                 for run in horizontal_runs(words_in_row, max(5, size * 0.70))]
+        # A run crossing a cut may be a spanning header. Preserve its original geometry.
+        if any(min(span) != max(span) for span in spans) or any(
+            run.box[0] < cut < run.box[2] for run in runs for cut in cuts
+        ):
+            cells.append(None)
+            continue
+        columns = [[] for _ in range(count)]
+        for word in words_in_row:
+            columns[sum(word.box[0] >= cut for cut in cuts)].append(word)
+        cells.append([
+            {"text": line_from(column).text, "bbox_pt": rounded(box_for(column))} if column else None
+            for column in columns
+        ])
+    return {"cells": cells, "row_runs": line_groups, "column_cuts_pt": [round(cut, 2) for cut in cuts] if infer else []}
+
+
+def horizontal_tables(pdf_page, words: list[Word], ruled: list[dict], size: float) -> list[dict]:
+    groups = []
+    minimum = (pdf_page.bbox[2] - pdf_page.bbox[0]) * 0.23
+    for edge in sorted(pdf_page.edges, key=lambda e: e["top"]):
+        if edge["orientation"] != "h" or edge["x1"] - edge["x0"] < minimum:
+            continue
+        for group in groups:
+            last = group[-1]
+            if abs(last["x0"] - edge["x0"]) < 3 and abs(last["x1"] - edge["x1"]) < 3 and edge["top"] - last["top"] < 9 * size:
+                group.append(edge)
+                break
+        else:
+            groups.append([edge])
+    output = []
+    for group in groups:
+        first, last = group[0], group[-1]
+        box = (min(edge["x0"] for edge in group), first["top"], max(edge["x1"] for edge in group), last["top"])
+        if len({round(edge["top"], 1) for edge in group}) < 3 or box[3] - box[1] < 2 * size:
+            continue
+        if any(overlapping(box, table["box"]) for table in ruled):
+            continue
+        captions = caption_near(words, box, size)
+        if len(captions) != 1:
+            continue
+        table = aligned_table_rows(words, box, size)
+        if sum(len(row) >= 2 for row in table["row_runs"]) < 2:
+            continue
+        caption = captions[0]
+        output.append({"box": box, "method": "horizontal_rules", **table,
+                       "caption_anchor": {"text": caption.text, "bbox_pt": rounded(caption.box)}})
+    return output
+
+
+def compose_negated_equals(page) -> list[dict]:
+    # TeX can draw a CMSY negation slash over '=' with zero advance.
+    chars = page.chars
+    equals = {tuple(char["matrix"]): index for index, char in enumerate(chars) if char["text"] == "="}
+    replacements, overlays, changes = {}, set(), []
+    for index, char in enumerate(chars):
+        font = char["fontname"].split("+")[-1]
+        target = equals.get(tuple(char["matrix"]))
+        if (target is None or char["text"] != "6" or not re.fullmatch(r"CMSY\d+", font)
+                or abs(char["x1"] - char["x0"]) > 0.05):
+            continue
+        base = chars[target]
+        if abs(base["size"] - char["size"]) > 0.05 or target in replacements:
+            continue
+        replacements[target] = {**base, "text": "≠"}
+        overlays.add(index)
+        changes.append({"rule": "tex_negation_overlay", "from": [char["text"], base["text"]],
+                        "to": "≠", "font": font, "bbox_pt": rounded(coordinates(base)),
+                        "overlay_bbox_pt": rounded(coordinates(char))})
+    if changes:
+        page.objects["char"] = [replacements.get(i, c) for i, c in enumerate(chars) if i not in overlays]
+    return changes
 
 
 def read_page(pdf_page) -> Page:
     clean = pdf_page.dedupe_chars(tolerance=0.75)
+    corrections = compose_negated_equals(clean)
     extracted = clean.extract_words(x_tolerance=2, y_tolerance=3, return_chars=True, expand_ligatures=False)
     words = [
         Word(
             item["text"],
             coordinates(item),
             median(char["size"] for char in item["chars"]),
-            any("bold" in char["fontname"].lower() for char in item["chars"]),
+            any(EMPHASIZED_FONT.search(char["fontname"]) for char in item["chars"]),
             item["upright"],
         )
         for item in extracted
     ]
     tables = ruled_tables(clean)
+    size = median(word.size for word in words if word.upright) if any(word.upright for word in words) else 10
+    tables.extend(horizontal_tables(clean, [word for word in words if word.upright], tables, size))
     body = [
         word for word in words
         if word.upright and not any(point_in_box(word, table["box"]) for table in tables)
     ]
-    size = median(word.size for word in body) if body else 10
+    size = median(word.size for word in body) if body else size
     page = Page(
         pdf_page.page_number,
         pdf_page.bbox,
@@ -211,6 +318,7 @@ def read_page(pdf_page) -> Page:
         [word for word in words if not word.upright],
         [coordinates(image) for image in pdf_page.images],
         tables,
+        corrections,
     )
     pdf_page.close()
     return page
@@ -231,12 +339,16 @@ def margin_key(line: Line, page: Page) -> tuple | None:
 
 def line_kind(line: Line, page: Page) -> str:
     text = line.text.strip()
+    if page.number == 1 and line.size >= page.size * 1.4 and line.box[1] < page.box[3] * 0.32:
+        return "title"
     if CAPTION.match(text) and (line.size < page.size * 0.97 or line.bold or re.search(r"[:：]", text[:18])):
         return "caption"
     if SECTION.fullmatch(text) or (
         len(text) <= 95 and NUMBERED_HEADING.match(text) and (line.bold or line.size > page.size * 1.08)
     ):
         return "heading"
+    if re.search(r"[=∑√∫≈≤≥]", text) and re.search(r"\(\d+(?:\.\d+)*\)$", text):
+        return "numbered_formula_candidate"
     if line.size <= page.size * 0.83 and re.match(r"^(?:[*†‡]|\d{1,2}\s+)", text):
         if line.box[1] >= page.box[1] + (page.box[3] - page.box[1]) * 0.70:
             return "footnote"
@@ -273,6 +385,30 @@ def order_regions(regions: list[dict], gutter: float | None) -> list[dict]:
     return ordered + left + right
 
 
+def paragraph_index(content: list[dict], size: float) -> list[dict]:
+    paragraphs = []
+    previous = None
+    for block in content:
+        if block["kind"] not in {"body", "title", "heading", "caption", "footnote", "numbered_formula_candidate"}:
+            previous = None
+            continue
+        x, top, right, bottom = block["bbox_pt"]
+        continuation = False
+        if previous is not None and block["kind"] == previous["kind"] and block["lane"] == previous["lane"]:
+            prev_x, _, _, prev_bottom = previous["bbox_pt"]
+            continuation = (-1 <= top - prev_bottom <= 0.8 * size and x - prev_x < 0.85 * size
+                            and block["kind"] in {"body", "title"})
+        if continuation:
+            p = paragraphs[-1]
+            p["block_ids"].append(block["id"])
+            p["bbox_pt"] = [min(x, p["bbox_pt"][0]), p["bbox_pt"][1], max(right, p["bbox_pt"][2]), bottom]
+        else:
+            paragraphs.append({"kind": block["kind"], "lane": block["lane"],
+                               "bbox_pt": block["bbox_pt"], "block_ids": [block["id"]]})
+        previous = block
+    return paragraphs
+
+
 def parse_page(page: Page, recurring: Counter) -> dict:
     rows, furniture = [], []
     for row in page.rows:
@@ -305,7 +441,7 @@ def parse_page(page: Page, recurring: Counter) -> dict:
             "kind": "table",
             "lane": lane_for(table["box"], gutter),
             "bbox_pt": rounded(table["box"]),
-            "cells": table["cells"],
+            **{key: value for key, value in table.items() if key != "box"},
         })
 
     content = order_regions(regions, gutter)
@@ -320,8 +456,8 @@ def parse_page(page: Page, recurring: Counter) -> dict:
     table_text = (
         cell["text"] or ""
         for table in page.tables
-        for row in table["cells"]
-        for cell in row
+        for row in table.get("row_runs", table["cells"])
+        for cell in row or []
         if cell is not None
     )
     captured = "\n".join([block.get("text", "") for block in blocks] + list(table_text))
@@ -332,6 +468,8 @@ def parse_page(page: Page, recurring: Counter) -> dict:
         issues.append("unmapped_glyphs")
     if rotated:
         issues.append("rotated_text_requires_order_review")
+    if any(table["method"] == "horizontal_rules" for table in page.tables):
+        issues.append("inferred_table_structure")
     if content and sum(len(block.get("text", "")) for block in content) < 90:
         page_area = (page.box[2] - page.box[0]) * (page.box[3] - page.box[1])
         if any((box[2] - box[0]) * (box[3] - box[1]) >= page_area * 0.5 for box in page.images):
@@ -344,7 +482,9 @@ def parse_page(page: Page, recurring: Counter) -> dict:
         "gutter_x_pt": round(gutter, 2) if gutter is not None else None,
         "blocks": blocks,
         "reading_order": [block["id"] for block in content],
+        "paragraphs": paragraph_index(content, page.size),
         "image_regions_pt": [rounded(box) for box in page.images],
+        "corrections": page.corrections,
         "issues": issues,
     }
 
@@ -357,14 +497,41 @@ def parse_pdf(path: Path) -> dict:
         recurring.update({key for row in page.rows if (key := margin_key(line_from(row), page)) is not None})
     parsed = [parse_page(page, recurring) for page in pages]
     issues = [{"page": page["page"], "codes": page["issues"]} for page in parsed if page["issues"]]
+    sections = []
+    for page in parsed:
+        for block in page["blocks"]:
+            if block["kind"] != "heading":
+                continue
+            marker = re.match(r"^(\d+(?:\.\d+)*)[.)]?\s+", block["text"])
+            sections.append({"title": block["text"], "page": page["page"], "block_id": block["id"],
+                             "bbox_pt": block["bbox_pt"],
+                             "level": len(marker[1].split(".")) if marker else 1})
     return {
         "input": path.name,
         "status": "partial" if issues else "success",
         "coordinate_system": COORDINATE_SYSTEM,
         "page_count": len(parsed),
         "pages": parsed,
+        "sections": sections,
         "issues": issues,
     }
+
+
+def text_view(pages: list[dict]) -> str:
+    lines = []
+    for page in pages:
+        lines.append(f"\n## PDF page {page['page']} ({page['layout']})")
+        blocks = {block["id"]: block for block in page["blocks"]}
+        for id_ in page["reading_order"]:
+            block = blocks[id_]
+            if block["kind"] == "table":
+                lines.append(f"[{id_} table {block['method']}]")
+                rows = block.get("row_runs", block["cells"])
+                lines.extend(" | ".join((cell.get("text") or "") if cell else "" for cell in row)
+                             for row in rows if row is not None)
+            else:
+                lines.append(f"[{id_}] {block['text']}")
+    return "\n".join(lines).lstrip() + "\n"
 
 
 def main() -> int:
@@ -373,6 +540,7 @@ def main() -> int:
     parser.add_argument("--case", type=Path, help="Case JSON containing the original case_id")
     parser.add_argument("--input-id", help="Original material identifier, if supplied separately")
     parser.add_argument("--output", type=Path, required=True, help="Path for the UTF-8 JSON result")
+    parser.add_argument("--text-output", type=Path, help="Optional ordered page text with evidence block IDs")
     args = parser.parse_args()
 
     case = {}
@@ -411,8 +579,16 @@ def main() -> int:
             for code in page["issues"]
         ]
     )
+    for issue in result["uncertainty"]:
+        if issue.get("code") == "inferred_table_structure":
+            page = result["pages"][issue["page"] - 1]
+            issue["regions"] = [{"block_id": block["id"], "bbox_pt": block["bbox_pt"]}
+                                for block in page["blocks"] if block.get("method") == "horizontal_rules"]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.text_output is not None and not exit_code:
+        args.text_output.parent.mkdir(parents=True, exist_ok=True)
+        args.text_output.write_text(text_view(result["pages"]), encoding="utf-8")
     return exit_code
 
 
