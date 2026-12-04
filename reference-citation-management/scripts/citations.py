@@ -26,6 +26,7 @@ CANDIDATE = re.compile(
 )
 ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 ROLES = {"support", "background", "existing"}
+NUMERIC_MARK = re.compile(r"\[\s*\d+(?:\s*[,;，、–—-]\s*\d+)*\s*\]")
 
 
 def read_json(path):
@@ -44,6 +45,8 @@ def normalize_doi(value):
 
 
 def comparable(value):
+    if isinstance(value, list):
+        return tuple(comparable(item) for item in value)
     text = unicodedata.normalize("NFKC", str(value)).casefold()
     return "".join(ch for ch in text if ch.isalnum())
 
@@ -78,7 +81,7 @@ def library_index(records, changes, uncertainty):
         if len(ids) < 2:
             continue
         conflicts = []
-        for field in ("title", "authors", "year"):
+        for field in ("title", "authors", "year", "version", "venue"):
             values = {comparable(library[key][field]) for key in ids if library[key].get(field)}
             if len(values) > 1:
                 conflicts.append(field)
@@ -161,6 +164,61 @@ def bibliography_entry(row):
     return ". ".join(str(value).rstrip(".") for value in [*parts, details, tail] if value) + "."
 
 
+def original_numbers(text):
+    """Expand a numeric group against the supplied old roster, including missing slots."""
+    labels = []
+    for part in re.split(r"[,;，、]", text[1:-1]):
+        ends = [int(value) for value in re.split(r"[-–—]", part)]
+        if len(ends) == 1:
+            labels.append(ends[0])
+            continue
+        if len(ends) != 2:
+            labels.append(part.strip())
+            continue
+        first, last = ends
+        if last < first or last - first + 1 > 1000:
+            labels.append(part.strip())
+            continue
+        labels.extend(range(first, last + 1))
+    return list(dict.fromkeys(str(value) for value in labels))
+
+
+def bind_old_markers(candidates, plan, starts, text):
+    """Carry known original labels through the edit, allowing explicit edits to override them."""
+    explicit = plan.get("citations", [])
+    original = defaultdict(list)
+    for record in plan["library"]:
+        if record.get("old_number") is not None:
+            original[str(record["old_number"])].append(record["id"])
+    for label, identity in plan.get("original_labels", {}).items():
+        original[label] = identity if isinstance(identity, list) else [identity]
+
+    overrides = [location(text, starts, row) for row in explicit
+                 if row.get("action", "replace") in {"replace", "remove", "ignore"}]
+    auto = []
+    for candidate in candidates:
+        anchor = candidate["anchor"]
+        if any(a <= candidate["start"] and candidate["end"] <= b for a, b in overrides):
+            continue
+        if plan.get("bind_numeric") and NUMERIC_MARK.fullmatch(anchor):
+            labels = original_numbers(anchor)
+        elif anchor in original:
+            labels = [anchor]
+        else:
+            continue
+
+        links, gaps = [], []
+        for label in labels:
+            ids = list(dict.fromkeys(original.get(label, [])))
+            if not ids:
+                gaps.append(f"Original label {label} has no supplied record")
+            for key in ids:
+                links.append({"id": key, "role": "existing", "original_label": label,
+                              "basis": f"Original label {label} in the supplied reference roster"})
+        auto.append({**candidate, "links": links, "binding": "original_roster", "gaps": gaps})
+    return [*explicit, *auto]
+
+
 def apply_plan(text, plan):
     style = plan.get("style", "numeric")
     if style not in {"numeric", "author-year"}:
@@ -182,7 +240,7 @@ def apply_plan(text, plan):
             if label:
                 labels[label.strip().casefold()].add(key)
 
-    for row in plan["citations"]:
+    for row in bind_old_markers(candidates, plan, starts, text):
         a, b = location(text, starts, row)
         action = row.get("action", "replace")
         if action not in {"replace", "insert_before", "insert_after", "remove", "ignore"}:
@@ -200,7 +258,8 @@ def apply_plan(text, plan):
         if action in {"replace", "remove", "ignore"}:
             covered.update(c["start"] for c in candidates if a <= c["start"] and c["end"] <= b)
         entry = {"line": row["line"], "column": a - starts[row["line"] - 1] + 1,
-                 "action": action, "anchor": row["anchor"], "reason": row.get("reason"), "links": []}
+                 "action": action, "anchor": row["anchor"], "reason": row.get("reason"), "links": [],
+                 "binding": row.get("binding", "explicit")}
         if row.get("claim"):
             entry["claim"] = row["claim"]
         if row.get("limitation"):
@@ -214,13 +273,21 @@ def apply_plan(text, plan):
         if any((start < j and i < stop) or (start == stop and i < start < j) for i, j in protected):
             raise ValueError(f"citation edit touches protected markup at line {row['line']}")
         ids = []
+        gaps = list(row.get("gaps", []))
+        group_targets = defaultdict(set)
+        if entry["binding"] == "original_roster":
+            for link in row.get("links", []):
+                key = link["id"]
+                group_targets[link["original_label"]].add(aliases.get(key, key))
         for link in [] if action == "remove" else row.get("links", []):
             key, role, basis = link["id"], link.get("role"), link.get("basis")
             ref = aliases.get(key)
             record = library.get(ref, {})
             original = library.get(key, {})
             label = record.get("label")
-            if key in blocked or ref in blocked:
+            if len(group_targets[link.get("original_label")]) > 1:
+                issue = "Original label points to distinct records and needs instance-level resolution"
+            elif key in blocked or ref in blocked:
                 issue = blocked.get(key) or blocked[ref]
             elif role == "uncertain" and isinstance(basis, str) and basis.strip():
                 issue = basis
@@ -236,16 +303,23 @@ def apply_plan(text, plan):
                                    "resolved_id": ref if issue is None else None, "issue": issue})
             if issue:
                 uncertainty.append({"line": row["line"], "id": key, "reason": issue, "basis": basis})
+                gaps.append(issue)
             elif ref not in ids:
                 ids.append(ref)
+        uncertainty.extend({"line": row["line"], "anchor": row["anchor"], "reason": gap}
+                           for gap in row.get("gaps", []))
         if action != "remove" and not ids and not row.get("links"):
-            uncertainty.append({"line": row["line"], "anchor": row["anchor"],
-                                "reason": row.get("reason") or "citation could not be resolved"})
+            if not gaps and not row.get("limitation"):
+                uncertainty.append({"line": row["line"], "anchor": row["anchor"],
+                                    "reason": row.get("reason") or "citation could not be resolved"})
+        entry["gaps"] = list(dict.fromkeys(gaps))
         if row.get("pending_marker") is not None:
             marker = row["pending_marker"]
             if not isinstance(marker, str) or not marker.strip() or "\n" in marker or CANDIDATE.search(marker):
                 raise ValueError(f"invalid pending marker at line {row['line']}")
             entry["pending_marker"] = marker
+            if not gaps and not row.get("limitation"):
+                uncertainty.append({"line": row["line"], "anchor": row["anchor"], "reason": marker})
         operations.append((start, stop, entry, ids))
 
     unresolved = [c for c in candidates if c["start"] not in covered]
@@ -276,6 +350,8 @@ def apply_plan(text, plan):
             rendered = ", ".join(f"[{n}]" for n in digits) if plan.get("numeric_group") == "separate" else "[" + ", ".join(digits) + "]"
         else:
             rendered = "(" + "; ".join(library[key]["label"] for key in sorted(ids, key=lambda key: library[key]["label"].casefold())) + ")"
+        if ids and (entry["gaps"] or entry.get("pending_marker")):
+            rendered += " " + entry.get("pending_marker", pending_marker)
         if action == "insert_after":
             rendered = " " + rendered
         if action == "insert_before":
@@ -330,7 +406,14 @@ def main():
             "input_id": case.get("input_id", plan.get("input_id", args.body.name)),
             "status": "partial" if uncertainty else "success",
             "result": {"manuscript": manuscript_name, "bibliography": "references.md", "references": refs,
-                       "citation_map": mapping},
+                       "citation_map": mapping,
+                       "coverage": {
+                           "automatic_bindings": sum(row["binding"] == "original_roster" for row in mapping),
+                           "supported_locations": sum(any(link.get("new_label") is not None and link["role"] == "support"
+                                                          for link in row["links"]) for row in mapping),
+                           "locations_requiring_review": sum(bool(row.get("gaps") or row.get("limitation") or
+                                                                   row.get("pending_marker")) for row in mapping),
+                       }},
             "sources": [{"file": plan.get("source_file", args.body.name)}] + [
                 {"id": row["id"], "source": row.get("source")} for row in plan["library"]
             ],
