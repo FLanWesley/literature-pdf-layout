@@ -1,15 +1,24 @@
 # 局部编辑示例
 
-用 `python3 -B scripts/deck.py start.pptx` 得到实际页和形状 ID。以下为虚构例子，在第 2 页的某个文本 run 更正测量值。
+用 `python3 -B scripts/deck.py start.pptx` 得到版式、实际页与形状 ID、表值和图片指纹。以下为虚构示例。替换图的路径相对于计划文件。
 
 ~~~json
-{"case_id":"demo","input_id":"demo-deck","edits":[
- {"slide":2,"shape_id":"5","mode":"exact_run","before":"3.0 mV","after":"3.2 mV","source":"demo.csv record 2"}
-],"notes":[{"slide":2,"claim":"Calibration reading","notes":"Read the corrected value.","sources":["demo.csv record 2"]}]}
+{
+ "case_id":"demo","input_id":"demo-deck",
+ "edits":[
+  {"slide":2,"shape_id":"5","mode":"exact_run","before":"旧校准","after":"新校准","source":"更正说明第 1 条"},
+  {"slide":2,"shape_id":"7","mode":"table_cell","row":2,"column":2,"before":"3.2 mV","after":"3.4 mV","source":"demo.csv 第 2 条记录"},
+  {"slide":2,"shape_id":"8","mode":"picture","file":"corrected.png","before_sha256":"填写实际检查得到的原图 SHA-256","source":"更正说明附件 A"}
+ ],
+ "native_notes":[{"slide":2,"notes":"说明校准后读数为 3.4 mV。","sources":["demo.csv 第 2 条记录"]}],
+ "notes":[{"slide":2,"claim":"校准读数","notes":"说明测量条件。","sources":["demo.csv 第 2 条记录"]}]
+}
 ~~~
 
 ~~~bash
 python3 -B scripts/deck.py start.pptx --plan edit.json --out output
 ~~~
 
-示意结果为带局部编辑的 `presentation.pptx`、逐页文稿和结构证据。一次精确改动需要在原单个 run 中唯一命中。省略 `mode` 时按调查所得整块原文字匹配。要从模板新建，提供 `slides`，每项使用实际 `layout` 部件路径和由占位符索引到文本的 `placeholders`，以及可选图片 `file`、`box_inches`、`source`。指定案例输出需要按实际原约定补齐。
+示意输出含 `presentation.pptx`、`speaker-notes.md` 与 `slide-evidence.json`。后者列出实际改动、图片前后指纹及包内新增和变动的部件。逐项核对渲染和科研来源后再填写案例最终结果。精确文字改动须在单个原文本 run 内唯一命中，整块文字替换按原值匹配。行、列、页号从 1 开始。
+
+从模板新建时，提供 `slides`，每页指定实际 `layout` 部件路径、从占位符索引到文本的 `placeholders`，以及可选 `images`，每个图片包含 `file`、`box_inches`、`source`。模板与输入图均由案例提供；支持内嵌 PNG/JPEG。保留原文件以便逐轮比对。

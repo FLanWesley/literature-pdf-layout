@@ -1,11 +1,13 @@
 """Inspect template structure, populate selected layouts, or amend selected slide text."""
 
 import argparse
+from hashlib import sha256
 import json
 import posixpath
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
+from notes_part import native_notes
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -63,6 +65,38 @@ def shapes(root):
                      "text": " ".join((x.text or "") for x in body.iter(q(A, "t"))) if body is not None else ""}
 
 
+def graphic_objects(parts, slide, root):
+    rels = {r.get("Id"): r for r in relationships(parts, slide)}
+    for node in root.iter():
+        tag = node.tag.split("}")[-1]
+        if tag not in {"graphicFrame", "pic"}:
+            continue
+        identity = node.find(f"./*/{q(P,'cNvPr')}")
+        if identity is None:
+            continue
+        info = {"shape_id": identity.get("id"), "name": identity.get("name")}
+        if tag == "graphicFrame":
+            table = node.find(f".//{q(A,'tbl')}")
+            if table is not None:
+                rows = [[read_body(cell.find(q(A, "txBody"))) for cell in row.findall(q(A, "tc"))]
+                        for row in table.findall(q(A, "tr"))]
+                yield table, {**info, "kind":"table", "cells":rows}
+        else:
+            for blip in node.iter(q(A, "blip")):
+                rel = rels.get(blip.get(q(R, "embed")))
+                if rel is not None:
+                    media = resolve(slide, rel.get("Target"))
+                    yield node, {**info, "kind":"picture", "part":media,
+                                 "sha256":sha256(parts[media]).hexdigest()}
+                    break
+
+
+def read_body(body):
+    if body is None:
+        return ""
+    return "\n".join("".join(x.text or "" for x in p.iter(q(A, "t"))) for p in body.findall(q(A, "p")))
+
+
 def inspect(parts):
     layouts = []
     for key in sorted(parts):
@@ -74,15 +108,17 @@ def inspect(parts):
     for i, key in enumerate(slide_index(parts), 1):
         layout = next((resolve(key, r.get("Target")) for r in relationships(parts, key)
                        if r.get("Type", "").endswith("/slideLayout")), None)
+        root = parse(parts, key)
         slides.append({"slide": i, "part": key, "layout": layout,
-                       "shapes": [info for _, info in shapes(parse(parts, key))]})
+                       "shapes": [info for _, info in shapes(root)],
+                       "graphics": [info for _, info in graphic_objects(parts, key, root)]})
     return {"layouts": layouts, "slides": slides}
 
 
-def text_in(node, value):
-    body = node.find(q(P, "txBody"))
+def text_in(node, value, ns=P):
+    body = node.find(q(ns, "txBody"))
     if body is None:
-        body = ET.SubElement(node, q(P, "txBody"))
+        body = ET.SubElement(node, q(ns, "txBody"))
         ET.SubElement(body, q(A, "bodyPr"))
         ET.SubElement(body, q(A, "lstStyle"))
     old_paragraphs = body.findall(q(A, "p"))
@@ -193,7 +229,32 @@ def build_slides(parts, specs, base):
     serialize(parts, "[Content_Types].xml", types)
 
 
-def apply_edits(parts, edits):
+def replace_picture(parts, slide, node, spec, base):
+    data = (base / spec["file"]).read_bytes()
+    extension = Path(spec["file"]).suffix.lower()
+    mime = {".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg"}[extension]
+    stem = sha256(data).hexdigest()
+    name = "ppt/media/patch-" + stem[:22] + extension
+    parts[name] = data
+    rels = relationships(parts,slide)
+    i = 1
+    used = {x.get("Id") for x in rels}
+    while f"rId{i}" in used:
+        i += 1
+    rid = f"rId{i}"
+    ET.SubElement(rels,q(PKG,"Relationship"),Id=rid,Type=R+"/image",
+                  Target=posixpath.relpath(name,posixpath.dirname(slide)))
+    blip = node.find(f"./{q(P,'blipFill')}/{q(A,'blip')}")
+    blip.set(q(R,"embed"),rid)
+    serialize(parts,relpath(slide),rels)
+    types = parse(parts,"[Content_Types].xml")
+    if not any(x.get("PartName")=="/"+name for x in types):
+        ET.SubElement(types,q(CT,"Override"),PartName="/"+name,ContentType=mime)
+        serialize(parts,"[Content_Types].xml",types)
+    return stem
+
+
+def apply_edits(parts, edits, base):
     slides = slide_index(parts)
     changes = []
     for move in edits:
@@ -202,6 +263,33 @@ def apply_edits(parts, edits):
             raise ValueError(f"Slide number outside the original presentation: {number}")
         key = slides[number-1]
         root = parse(parts, key)
+        mode = move.get("mode")
+        if mode in {"table_cell","picture"}:
+            kind = "table" if mode=="table_cell" else "picture"
+            target = next(((n,v) for n,v in graphic_objects(parts,key,root)
+                           if v["kind"]==kind and v["shape_id"]==str(move["shape_id"])), None)
+            if target is None:
+                raise ValueError(f"Target {kind} object is absent on slide {number}")
+            obj, info = target
+            if kind=="table":
+                if min(move["row"],move["column"])<1:
+                    raise ValueError("Use 1-based table row and column")
+                cell = obj.findall(q(A,"tr"))[move["row"]-1].findall(q(A,"tc"))[move["column"]-1]
+                if read_body(cell.find(q(A,"txBody")))!=move["before"]:
+                    raise ValueError("Table baseline value does not match")
+                values = list(cell.iter(q(A,"t")))
+                if len(values)==1:
+                    values[0].text = move["after"]
+                else:
+                    text_in(cell,move["after"],A)
+                changes.append(move)
+            else:
+                if info["sha256"]!=move["before_sha256"].lower():
+                    raise ValueError("Original image fingerprint does not match")
+                digest = replace_picture(parts,key,obj,move,base)
+                changes.append({**move,"after_sha256":digest})
+            serialize(parts,key,root)
+            continue
         target = next(((n, info) for n, info in shapes(root) if info["shape_id"] == str(move["shape_id"])), None)
         if not target:
             raise ValueError(f"Shape absent on slide {number}")
@@ -228,13 +316,15 @@ def main():
     args = ap.parse_args()
     with ZipFile(args.template) as z:
         parts = {n: z.read(n) for n in z.namelist()}
+    original = parts.copy()
     if not args.plan:
         print(json.dumps(inspect(parts), ensure_ascii=False, indent=2))
         return
     plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
     if plan.get("slides") is not None:
         build_slides(parts, plan["slides"], args.plan.parent)
-    changes = apply_edits(parts, plan.get("edits", []))
+    changes = apply_edits(parts, plan.get("edits", []), args.plan.parent)
+    native_notes(parts,slide_index(parts),plan.get("native_notes",[]),text_in)
     args.out.mkdir(parents=True, exist_ok=True)
     with ZipFile(args.out/"presentation.pptx", "w", ZIP_DEFLATED) as z:
         for key, content in parts.items():
@@ -247,6 +337,8 @@ def main():
     report = {"case_id": plan.get("case_id"), "input_id": plan.get("input_id"), "status": "partial",
               "presentation": "presentation.pptx", "notes": notes, "changes": changes,
               "structure": inspect(parts), "uncertainty": plan.get("uncertainty", []),
+              "changed_parts": sorted(n for n in original if original[n]!=parts.get(n)),
+              "added_parts": sorted(parts.keys()-original.keys()),
               "pending_checks": ["Render the actual deck and reconcile all slide evidence and layout"]}
     (args.out/"slide-evidence.json").write_text(json.dumps(report, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
 
