@@ -3,9 +3,12 @@
 import argparse
 import json
 import posixpath
+import struct
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
+
+from notes_part import native_notes
 
 P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -105,7 +108,8 @@ def place_picture(parts, types, tree, rels, base, slide_no, image_no, spec):
     ext = file.suffix.lower()
     mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}[ext]
     media = f"ppt/media/zzu-{slide_no}-{image_no}{ext}"
-    parts[media] = file.read_bytes()
+    data = file.read_bytes()
+    parts[media] = data
     if not any(row.get("PartName") == "/" + media for row in types):
         ET.SubElement(types, q(CT, "Override"), PartName="/"+media, ContentType=mime)
     rid = f"rId{image_no+1}"
@@ -124,7 +128,13 @@ def place_picture(parts, types, tree, rels, base, slide_no, image_no, spec):
     ET.SubElement(stretch, q(A, "fillRect"))
     style = ET.SubElement(node, q(P, "spPr"))
     transform = ET.SubElement(style, q(A, "xfrm"))
-    x, y, w, h = [str(round(v*914400)) for v in spec["box_inches"]]
+    x, y, w, h = spec["box_inches"]
+    dimensions = (struct.unpack(">II", data[16:24]) if ext == ".png" else spec.get("image_size"))
+    if dimensions:
+        factor = min(w/dimensions[0],h/dimensions[1])
+        ww,hh = dimensions[0]*factor,dimensions[1]*factor
+        x,y,w,h = x+(w-ww)/2,y+(h-hh)/2,ww,hh
+    x,y,w,h = [str(round(v*914400)) for v in (x,y,w,h)]
     ET.SubElement(transform, q(A, "off"), x=x, y=y)
     ET.SubElement(transform, q(A, "ext"), cx=w, cy=h)
     geometry = ET.SubElement(style, q(A, "prstGeom"), prst="rect")
@@ -223,11 +233,12 @@ def main():
     if plan.get("slides") is not None:
         build_slides(parts, plan["slides"], args.plan.parent)
     changes = apply_edits(parts, plan.get("edits", []))
+    notes = plan.get("notes", [])
+    native_notes(parts, slide_index(parts), notes, text_in)
     args.out.mkdir(parents=True, exist_ok=True)
     with ZipFile(args.out/"presentation.pptx", "w", ZIP_DEFLATED) as z:
         for key, content in parts.items():
             z.writestr(key, content)
-    notes = plan.get("notes", [])
     (args.out/"speaker-notes.md").write_text(
         "\n\n".join(f"## {n['slide']}. {n.get('claim', '')}\n\n{n.get('notes', '')}\n\n"
                      + "\n".join(f"- {source}" for source in n.get("sources", [])) for n in notes),
