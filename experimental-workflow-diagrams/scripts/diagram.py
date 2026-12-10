@@ -1,6 +1,7 @@
 """Render a source-mapped schematic or make an ID-scoped edit to supplied SVG."""
 
 import argparse
+from heapq import heappop, heappush
 import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -67,6 +68,57 @@ def port_at(box, relative):
     return x + u * w, y + v * h
 
 
+def outside(box, point):
+    x, y, w, h = box
+    px, py = point
+    if px == x or px == x+w:
+        return px + (-10 if px == x else 10), py
+    return px, py + (-10 if py == y else 10)
+
+
+def intersects(a, b, box):
+    """Test whether an axis-aligned segment enters a component's interior."""
+    x, y, w, h = box
+    if a[0] == b[0]:
+        lo, hi = sorted((a[1], b[1]))
+        return x < a[0] < x + w and lo < y + h and y < hi
+    if a[1] == b[1]:
+        lo, hi = sorted((a[0], b[0]))
+        return y < a[1] < y + h and lo < x + w and x < hi
+    raise ValueError("Use horizontal and vertical connector segments")
+
+
+def orthogonal(start, end, boxes, width, height):
+    """Prefer short routes with few turns, avoiding every component boundary."""
+    xs = {start[0], end[0]}
+    ys = {start[1], end[1]}
+    for x, y, w, h in boxes:
+        xs.update((x, x+w, max(4, x-12), min(width-4, x+w+12)))
+        ys.update((y, y+h, max(60, y-12), min(height-34, y+h+12)))
+    xs, ys = sorted(xs), sorted(ys)
+    goal = (xs.index(end[0]), ys.index(end[1]))
+    todo = [(0, xs.index(start[0]), ys.index(start[1]), 0, [])]
+    done = set()
+    while todo:
+        cost, i, j, direction, path = heappop(todo)
+        if (i, j, direction) in done:
+            continue
+        done.add((i, j, direction))
+        here = (xs[i], ys[j])
+        trail = [*path, here]
+        if (i, j) == goal:
+            return [p for k, p in enumerate(trail) if k in (0, len(trail)-1)
+                    or (trail[k-1][0] == p[0]) != (p[0] == trail[k+1][0])]
+        for ii, jj, axis in [(i-1, j, 1), (i+1, j, 1), (i, j-1, 2), (i, j+1, 2)]:
+            if 0 <= ii < len(xs) and 0 <= jj < len(ys):
+                there = (xs[ii], ys[jj])
+                if not any(intersects(here, there, box) for box in boxes):
+                    step = abs(here[0]-there[0]) + abs(here[1]-there[1])
+                    heappush(todo, (cost + step + (16 if direction and axis != direction else 0),
+                                    ii, jj, axis, trail))
+    raise ValueError("No orthogonal path found between ports. Check component spacing.")
+
+
 def make(plan):
     width, height = plan.get("size", [960, 540])
     root = ET.Element(f"{{{SVG}}}svg", {"viewBox": f"0 0 {width} {height}", "width": str(width),
@@ -86,6 +138,7 @@ def make(plan):
     if plan.get("subtitle"):
         text(root, 28, 56, plan["subtitle"], size=13)
     known, boxes, sources = set(), {}, []
+    checks = []
 
     def group(parent, item, role):
         key = item["id"]
@@ -144,9 +197,29 @@ def make(plan):
             start = ports[obj["from"], obj["from_port"]]
         if obj.get("to_port"):
             end = ports[obj["to"], obj["to_port"]]
-        points = obj.get("points") or [start, *obj.get("waypoints", []), end]
+        explicit = obj.get("points")
+        if explicit and (tuple(explicit[0]) != start or tuple(explicit[-1]) != end):
+            raise ValueError(f"Route enters an incorrect port for {obj['id']}")
+        if explicit or obj.get("waypoints"):
+            points = explicit or [start, *obj["waypoints"], end]
+        else:
+            endpoints = {obj["from"], obj["to"]}
+            obstacles = [box if name in endpoints else (box[0]-8, box[1]-8, box[2]+16, box[3]+16)
+                         for name, box in boxes.items()]
+            exit_point = outside(boxes[obj["from"]], start)
+            entry_point = outside(boxes[obj["to"]], end)
+            if any(not (0 <= x <= width and 0 <= y <= height) for x, y in (exit_point, entry_point)):
+                raise ValueError(f"Not enough clearance to exit the ports for {obj['id']}")
+            points = [start, *orthogonal(exit_point, entry_point, obstacles, width, height), end]
         if len(points) < 2 or any(not (0 <= x <= width and 0 <= y <= height) for x, y in points):
             raise ValueError(f"Invalid relationship route {obj['id']}")
+        hit = [name for name, box in boxes.items()
+               if any(intersects(a, b, box) for a, b in zip(points, points[1:]))]
+        if hit:
+            raise ValueError(f"Route for {obj['id']} crosses component interiors: {', '.join(hit)}")
+        checks.append({"connection_id": obj["id"], "ports": [obj.get("from_port"), obj.get("to_port")],
+                       "orthogonal_segments": len(points)-1, "path": points,
+                       "component_intersections": hit})
         attrs = {"points": " ".join(f"{x},{y}" for x, y in points), "stroke": color,
                  "stroke-width": 2, "fill": "none"}
         if marker:
@@ -155,8 +228,8 @@ def make(plan):
             attrs["stroke-dasharray"] = dash
         element(g, "polyline", attrs)
         if obj.get("label"):
-            x, y = obj.get("label_at", [(points[0][0] + points[-1][0]) / 2,
-                                        (points[0][1] + points[-1][1]) / 2 - 9])
+            a, b = max(zip(points, points[1:]), key=lambda z: abs(z[0][0]-z[1][0]) + abs(z[0][1]-z[1][1]))
+            x, y = obj.get("label_at", [(a[0]+b[0])/2, (a[1]+b[1])/2 - 9])
             text(g, x, y, obj["label"], size=12, anchor="middle")
 
     if plan.get("legend"):
@@ -173,7 +246,7 @@ def make(plan):
                 attrs["stroke-dasharray"] = dash
             element(root, "line", attrs)
             text(root, x + 43, y + 4, label, size=12)
-    return root, sources, []
+    return root, sources, checks
 
 
 def patch(path, plan):
@@ -213,12 +286,14 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
-    root, sources, changes = patch(args.original_svg, plan) if args.original_svg else make(plan)
+    root, sources, records = patch(args.original_svg, plan) if args.original_svg else make(plan)
     args.out.mkdir(parents=True, exist_ok=True)
     ET.ElementTree(root).write(args.out / "figure.svg", encoding="utf-8", xml_declaration=True)
     result = {"case_id": plan.get("case_id"), "input_id": plan.get("input_id"),
               "status": "partial", "source_file": "figure.svg", "sources": sources,
-              "changes": changes, "uncertainty": plan.get("uncertainty", []),
+              "changes": records if args.original_svg else [],
+              "routing_checks": [] if args.original_svg else records,
+              "uncertainty": plan.get("uncertainty", []),
               "pending_checks": ["Render SVG and inspect its content, text, bounds, and export properties"]}
     (args.out / "figure-evidence.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
